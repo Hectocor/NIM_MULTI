@@ -1,4 +1,4 @@
-import { createApiApp } from './app.js';
+import { createApiApp } from '../lib/app.js';
 
 const { app } = createApiApp({ realtime: 'http-polling' });
 

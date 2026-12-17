@@ -3,7 +3,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server } from 'socket.io';
-import { createApiApp } from './api/app.js';
+import { createApiApp } from './lib/app.js';
 import { serializeRoom } from './lib/gameService.js';
 
 const __filename = fileURLToPath(import.meta.url);

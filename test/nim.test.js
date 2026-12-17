@@ -11,7 +11,7 @@ import {
   validateMove,
 } from '../shared/nimLogic.js';
 import { createGameServer } from '../server.js';
-import { createApiApp } from '../api/app.js';
+import { createApiApp } from '../lib/app.js';
 
 function emitAck(socket, event, payload) {
   return new Promise((resolve) => {
