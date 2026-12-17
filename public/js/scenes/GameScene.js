@@ -1039,21 +1039,23 @@ export class GameScene extends Phaser.Scene {
     if (!obj) return;
 
     if (!present) {
-      obj.sprite.setVisible(false).disableInteractive();
+      obj.sprite.setVisible(false);
+      if (obj.sprite.input) obj.sprite.input.enabled = false;
       obj.glow.setAlpha(0);
       obj.flame.setVisible(false);
       return;
     }
 
     obj.sprite.setVisible(true).setAlpha(1).setAngle(0);
-    if (this.canInteractWithStick(rowIndex, stickIdx)) {
+    const canInteract = this.canInteractWithStick(rowIndex, stickIdx);
+    if (obj.sprite.input) {
+      obj.sprite.input.enabled = canInteract;
+    } else if (canInteract) {
       obj.sprite.setInteractive({
         hitArea: new Phaser.Geom.Rectangle(-10, -8, 72, 206),
         hitAreaCallback: Phaser.Geom.Rectangle.Contains,
         useHandCursor: true,
       });
-    } else {
-      obj.sprite.disableInteractive();
     }
 
     const lift = this.layout.selectLift;

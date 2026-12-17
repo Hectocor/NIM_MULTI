@@ -16,6 +16,7 @@ class NetworkClient {
     this.playerId = getTabPlayerId();
     this.listeners = new Map();
     this.mode = null; // 'socketio' | 'http-polling'
+    this.storage = 'memory';
     this.socket = null;
 
     this.activeRoomCode = null;
@@ -26,6 +27,9 @@ class NetworkClient {
     this._roomPollTimer = null;
     this._matchPollTimer = null;
     this._lobbyPollTimer = null;
+    this._roomPollToken = 0;
+    this._matchPollToken = 0;
+    this._roomMissCount = 0;
 
     this.readyPromise = this._initTransport();
 
@@ -43,6 +47,7 @@ class NetworkClient {
     try {
       const res = await fetch(`/api/health?playerId=${encodeURIComponent(this.playerId)}`);
       const data = await res.json();
+      this.storage = data.storage || 'memory';
       if (data.realtime === 'socketio' && typeof window.io === 'function') {
         this.mode = 'socketio';
         this.socket = window.io();
@@ -92,43 +97,59 @@ class NetworkClient {
 
   _startLobbyPolling() {
     if (this._lobbyPollTimer) return;
-    this._lobbyPollTimer = setInterval(async () => {
-      if (this.activeRoomCode) return;
-      try {
-        const stats = await this._fetchJson(
-          `/api/lobby/stats?playerId=${encodeURIComponent(this.playerId)}`
-        );
-        this._emitLocal('lobby:update', stats);
-      } catch {
-        // Ignore transient poll failure
-      }
-    }, 4000);
+    const scheduleNext = () => {
+      this._lobbyPollTimer = setTimeout(async () => {
+        if (!this.activeRoomCode) {
+          try {
+            const stats = await this._fetchJson(
+              `/api/lobby/stats?playerId=${encodeURIComponent(this.playerId)}`
+            );
+            if (stats?.storage) this.storage = stats.storage;
+            this._emitLocal('lobby:update', stats);
+          } catch {
+            // Ignore transient poll failure
+          }
+        }
+        scheduleNext();
+      }, 4500);
+    };
+    scheduleNext();
   }
 
   _stopRoomPolling() {
+    this._roomPollToken += 1;
+    this._roomMissCount = 0;
     if (this._roomPollTimer) {
-      clearInterval(this._roomPollTimer);
+      clearTimeout(this._roomPollTimer);
       this._roomPollTimer = null;
     }
   }
 
   _stopMatchPolling() {
+    this._matchPollToken += 1;
     if (this._matchPollTimer) {
-      clearInterval(this._matchPollTimer);
+      clearTimeout(this._matchPollTimer);
       this._matchPollTimer = null;
     }
   }
 
   _startRoomPolling(roomCode) {
     this._stopRoomPolling();
-    this._roomPollTimer = setInterval(async () => {
-      if (!this.activeRoomCode || this.activeRoomCode !== roomCode) return;
+    const token = this._roomPollToken;
+
+    const pollOnce = async () => {
+      if (token !== this._roomPollToken || !this.activeRoomCode || this.activeRoomCode !== roomCode) {
+        return;
+      }
+
       try {
         const res = await this._fetchJson(
           `/api/rooms/${encodeURIComponent(roomCode)}?playerId=${encodeURIComponent(this.playerId)}`
         );
 
-        if (!res.ok || res.roomState.status === 'abandoned') {
+        if (token !== this._roomPollToken) return;
+
+        if (res.ok && res.roomState?.status === 'abandoned') {
           this._stopRoomPolling();
           this.activeRoomCode = null;
           this.lastRoomState = null;
@@ -138,46 +159,52 @@ class NetworkClient {
           return;
         }
 
-        const next = res.roomState;
-        if (next.version === this.lastVersion) return;
+        if (!res.ok) {
+          this._roomMissCount += 1;
+          if (this._roomMissCount >= 6) {
+            this._stopRoomPolling();
+            this.activeRoomCode = null;
+            this.lastRoomState = null;
+            this._emitLocal('room:opponent_left', {
+              message:
+                this.storage === 'memory'
+                  ? 'Se perdió la sala en el servidor (falta configurar Upstash Redis en Vercel).'
+                  : 'La sala ya no está disponible.',
+            });
+            return;
+          }
+        } else {
+          this._roomMissCount = 0;
+          const next = res.roomState;
+          if (next.version > this.lastVersion) {
+            const prev = this.lastRoomState;
+            this.lastRoomState = next;
+            this.lastVersion = next.version;
 
-        const prev = this.lastRoomState;
-        this.lastRoomState = next;
-        this.lastVersion = next.version;
-
-        if (prev?.status === 'waiting' && next.status === 'playing') {
-          this._emitLocal('room:ready', { roomState: next });
-          return;
-        }
-
-        if (prev?.finished && !next.finished && next.moveCount === 0) {
-          this._emitLocal('game:restarted', { roomState: next });
-          return;
-        }
-
-        if (next.moveCount !== prev?.moveCount) {
-          this._emitLocal('game:state', { roomState: next });
-          return;
-        }
-
-        if (
-          next.finished &&
-          JSON.stringify(next.rematchVotes) !== JSON.stringify(prev?.rematchVotes)
-        ) {
-          this._emitLocal('game:rematch_status', { rematchVotes: next.rematchVotes });
-          return;
-        }
-
-        if (next.preview && next.preview.playerIndex !== this.myPlayerIndex) {
-          this._emitLocal('game:opponent_preview', {
-            rowIndex: next.preview.rowIndex,
-            stickIndices: next.preview.stickIndices,
-          });
+            if (prev?.status === 'waiting' && next.status === 'playing') {
+              this._emitLocal('room:ready', { roomState: next });
+            } else if (prev?.finished && !next.finished && next.moveCount === 0) {
+              this._emitLocal('game:restarted', { roomState: next });
+            } else if (next.moveCount !== prev?.moveCount) {
+              this._emitLocal('game:state', { roomState: next });
+            } else if (
+              next.finished &&
+              JSON.stringify(next.rematchVotes) !== JSON.stringify(prev?.rematchVotes)
+            ) {
+              this._emitLocal('game:rematch_status', { rematchVotes: next.rematchVotes });
+            }
+          }
         }
       } catch {
-        // Ignore transient network errors
+        // Ignore transient network errors and retry
       }
-    }, 650);
+
+      if (token === this._roomPollToken && this.activeRoomCode === roomCode) {
+        this._roomPollTimer = setTimeout(pollOnce, 750);
+      }
+    };
+
+    this._roomPollTimer = setTimeout(pollOnce, 750);
   }
 
   emitAck(event, payload = {}) {
@@ -195,7 +222,11 @@ class NetworkClient {
         this.socket.emit('lobby:stats', (stats) => resolve(stats));
       });
     }
-    return this._fetchJson(`/api/lobby/stats?playerId=${encodeURIComponent(this.playerId)}`);
+    const stats = await this._fetchJson(
+      `/api/lobby/stats?playerId=${encodeURIComponent(this.playerId)}`
+    );
+    if (stats?.storage) this.storage = stats.storage;
+    return stats;
   }
 
   async createRoom(playerName) {
@@ -267,11 +298,14 @@ class NetworkClient {
     }
 
     if (res.ok && res.queued) {
-      this._matchPollTimer = setInterval(async () => {
+      const token = this._matchPollToken;
+      const pollMatch = async () => {
+        if (token !== this._matchPollToken) return;
         try {
           const poll = await this._fetchJson(
             `/api/matchmaking/status?playerId=${encodeURIComponent(this.playerId)}`
           );
+          if (token !== this._matchPollToken) return;
           if (poll.ok && poll.matched) {
             this._stopMatchPolling();
             this.activeRoomCode = poll.roomCode;
@@ -284,11 +318,16 @@ class NetworkClient {
               playerIndex: poll.playerIndex,
               roomState: poll.roomState,
             });
+            return;
           }
         } catch {
           // Ignore transient poll error
         }
-      }, 700);
+        if (token === this._matchPollToken) {
+          this._matchPollTimer = setTimeout(pollMatch, 800);
+        }
+      };
+      this._matchPollTimer = setTimeout(pollMatch, 800);
     }
     return res;
   }
@@ -306,19 +345,9 @@ class NetworkClient {
   }
 
   async sendPreview(roomCode, rowIndex, stickIndices) {
-    if (this.mode === 'socketio') {
-      this.socket.emit('game:preview', { roomCode, rowIndex, stickIndices });
-      return;
-    }
-    if (!roomCode) return;
-    try {
-      await this._fetchJson(`/api/rooms/${encodeURIComponent(roomCode)}/preview`, {
-        method: 'POST',
-        body: JSON.stringify({ playerId: this.playerId, rowIndex, stickIndices }),
-      });
-    } catch {
-      // Ignore preview errors
-    }
+    // En modo HTTP serverless evitamos saturar con peticiones por cada toque de fósforo
+    if (this.mode !== 'socketio') return;
+    this.socket.emit('game:preview', { roomCode, rowIndex, stickIndices });
   }
 
   async sendMove(roomCode, rowIndex, stickIndices) {

@@ -330,6 +330,18 @@ input[type='text']:focus {
   text-align: center;
 }
 
+.warn-banner {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  color: #fde68a;
+  font-size: 12.5px;
+  line-height: 1.4;
+  text-align: center;
+}
+
 .toast {
   position: fixed;
   bottom: max(20px, env(safe-area-inset-bottom));

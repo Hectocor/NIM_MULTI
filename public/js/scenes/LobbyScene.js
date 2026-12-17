@@ -155,8 +155,13 @@ export class LobbyScene extends Phaser.Scene {
     if (!stats) return;
     const onlineEl = document.getElementById('stat-online');
     const roomsEl = document.getElementById('stat-rooms');
+    const warnEl = document.getElementById('storage-warning');
     if (onlineEl) onlineEl.textContent = `● En línea: ${stats.onlineCount}`;
     if (roomsEl) roomsEl.textContent = `Salas activas: ${stats.activeRooms}`;
+    if (warnEl) {
+      const needsRedis = network.mode === 'http-polling' && stats.storage === 'memory';
+      warnEl.classList.toggle('hidden', !needsRedis);
+    }
   }
 
   bindDomEvents() {
