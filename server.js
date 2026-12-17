@@ -3,408 +3,212 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server } from 'socket.io';
-import { applyMove, createBoard } from './shared/nimLogic.js';
+import { createApiApp } from './api/app.js';
+import { serializeRoom } from './lib/gameService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-
-function sanitizeName(name, fallback = 'Jugador') {
-  if (typeof name !== 'string') return fallback;
-  const trimmed = name.trim().replace(/\s+/g, ' ').slice(0, 18);
-  return trimmed.length > 0 ? trimmed : fallback;
-}
-
-function generateRoomCode(existingRooms) {
-  for (let attempt = 0; attempt < 20; attempt++) {
-    let code = '';
-    for (let i = 0; i < 5; i++) {
-      code += ROOM_ALPHABET[Math.floor(Math.random() * ROOM_ALPHABET.length)];
-    }
-    if (!existingRooms.has(code)) return code;
-  }
-  return `N${Date.now().toString(36).slice(-4).toUpperCase()}`;
-}
-
-function serializeRoom(room) {
-  return {
-    code: room.code,
-    status: room.status,
-    board: room.board,
-    turnIndex: room.turnIndex,
-    startingPlayer: room.startingPlayer,
-    finished: room.finished,
-    winnerIndex: room.winnerIndex,
-    loserIndex: room.loserIndex,
-    endReason: room.endReason,
-    moveCount: room.moveCount,
-    lastMove: room.lastMove,
-    rematchVotes: [...room.rematchVotes],
-    players: room.players.map((p) => ({
-      name: p.name,
-      score: p.score,
-      connected: p.connected,
-    })),
-  };
-}
-
 export function createGameServer() {
-  const app = express();
-  const httpServer = http.createServer(app);
-  const io = new Server(httpServer, {
-    cors: { origin: '*' },
-  });
+  const { app, store, service } = createApiApp({ realtime: 'socketio' });
 
+  // Estáticos locales (en Vercel, public/** lo sirve el CDN directamente)
   app.use(express.static(path.join(__dirname, 'public')));
   app.use('/shared', express.static(path.join(__dirname, 'shared')));
   app.get('/vendor/phaser.min.js', (_req, res) => {
     res.sendFile(path.join(__dirname, 'node_modules', 'phaser', 'dist', 'phaser.min.js'));
   });
-  app.get('/health', (_req, res) => {
-    res.json({ ok: true });
+  app.get('/vendor/socket.io.min.js', (_req, res) => {
+    res.sendFile(path.join(__dirname, 'node_modules', 'socket.io', 'client-dist', 'socket.io.min.js'));
   });
 
-  /** @type {Map<string, any>} */
-  const rooms = new Map();
+  const httpServer = http.createServer(app);
+  const io = new Server(httpServer, {
+    cors: { origin: '*' },
+  });
+
   /** @type {Map<string, string>} */
   const socketToRoom = new Map();
-  /** @type {Array<{ socketId: string, name: string }>} */
-  let matchmakingQueue = [];
 
-  function broadcastLobbyStats() {
+  async function broadcastLobbyStats() {
+    const counts = await store.getLobbyCounts();
     io.emit('lobby:update', {
-      onlineCount: io.engine.clientsCount,
-      queueCount: matchmakingQueue.length,
-      activeRooms: rooms.size,
+      onlineCount: Math.max(io.engine.clientsCount, counts.onlineCount),
+      queueCount: counts.queueCount,
+      activeRooms: counts.activeRooms,
     });
   }
 
-  function removeFromQueue(socketId) {
-    const before = matchmakingQueue.length;
-    matchmakingQueue = matchmakingQueue.filter((entry) => entry.socketId !== socketId);
-    return matchmakingQueue.length !== before;
-  }
-
-  function leaveCurrentRoom(socket, notifyOpponent = true) {
+  async function leaveSocketRoom(socket, notifyOpponent = true) {
     const code = socketToRoom.get(socket.id);
     if (!code) return;
 
     socketToRoom.delete(socket.id);
     socket.leave(code);
-
-    const room = rooms.get(code);
-    if (!room) return;
-
-    const playerIdx = room.players.findIndex((p) => p.socketId === socket.id);
-    if (playerIdx !== -1) {
-      room.players[playerIdx].connected = false;
-    }
+    await service.leaveRoom({ roomCode: code, playerId: socket.id });
 
     if (notifyOpponent) {
       socket.to(code).emit('room:opponent_left', {
         message: 'Tu oponente abandonó la sala.',
       });
     }
-
-    rooms.delete(code);
-    broadcastLobbyStats();
-  }
-
-  function createRoomInstance(hostSocket, hostName, guestSocket = null, guestName = null) {
-    const code = generateRoomCode(rooms);
-    const players = [
-      {
-        socketId: hostSocket.id,
-        name: sanitizeName(hostName, 'Jugador 1'),
-        score: 0,
-        connected: true,
-      },
-    ];
-
-    if (guestSocket) {
-      players.push({
-        socketId: guestSocket.id,
-        name: sanitizeName(guestName, 'Jugador 2'),
-        score: 0,
-        connected: true,
-      });
-    }
-
-    const room = {
-      code,
-      status: guestSocket ? 'playing' : 'waiting',
-      board: createBoard(),
-      startingPlayer: 0,
-      turnIndex: 0,
-      finished: false,
-      winnerIndex: null,
-      loserIndex: null,
-      endReason: null,
-      moveCount: 0,
-      lastMove: null,
-      rematchVotes: new Set(),
-      players,
-    };
-
-    rooms.set(code, room);
-    socketToRoom.set(hostSocket.id, code);
-    hostSocket.join(code);
-
-    if (guestSocket) {
-      socketToRoom.set(guestSocket.id, code);
-      guestSocket.join(code);
-    }
-
-    return room;
+    await broadcastLobbyStats();
   }
 
   io.on('connection', (socket) => {
-    broadcastLobbyStats();
+    store.heartbeat(socket.id).then(() => broadcastLobbyStats());
 
-    socket.on('lobby:stats', (ack) => {
+    socket.on('lobby:stats', async (ack) => {
+      const counts = await store.getLobbyCounts();
       const stats = {
-        onlineCount: io.engine.clientsCount,
-        queueCount: matchmakingQueue.length,
-        activeRooms: rooms.size,
+        onlineCount: Math.max(io.engine.clientsCount, counts.onlineCount),
+        queueCount: counts.queueCount,
+        activeRooms: counts.activeRooms,
       };
       if (typeof ack === 'function') ack(stats);
     });
 
-    socket.on('room:create', ({ playerName } = {}, ack) => {
-      removeFromQueue(socket.id);
-      leaveCurrentRoom(socket);
+    socket.on('room:create', async ({ playerName } = {}, ack) => {
+      await service.cancelMatch({ playerId: socket.id });
+      await leaveSocketRoom(socket);
 
-      const room = createRoomInstance(socket, playerName);
-      broadcastLobbyStats();
-
-      if (typeof ack === 'function') {
-        ack({
-          ok: true,
-          roomCode: room.code,
-          playerIndex: 0,
-          roomState: serializeRoom(room),
-        });
+      const res = await service.createRoom({ playerId: socket.id, playerName });
+      if (res.ok) {
+        socketToRoom.set(socket.id, res.roomCode);
+        socket.join(res.roomCode);
+        await broadcastLobbyStats();
       }
+      if (typeof ack === 'function') ack(res);
     });
 
-    socket.on('room:join', ({ roomCode, playerName } = {}, ack) => {
-      const normalizedCode = typeof roomCode === 'string' ? roomCode.trim().toUpperCase() : '';
-      const room = rooms.get(normalizedCode);
+    socket.on('room:join', async ({ roomCode, playerName } = {}, ack) => {
+      await service.cancelMatch({ playerId: socket.id });
+      await leaveSocketRoom(socket);
 
-      if (!room) {
-        if (typeof ack === 'function') {
-          ack({ ok: false, error: 'No existe una sala con ese código.' });
-        }
-        return;
-      }
-
-      if (room.players.length >= 2) {
-        if (typeof ack === 'function') {
-          ack({ ok: false, error: 'La sala ya está llena.' });
-        }
-        return;
-      }
-
-      if (room.players[0].socketId === socket.id) {
-        if (typeof ack === 'function') {
-          ack({ ok: false, error: 'Ya estás dentro de esta sala.' });
-        }
-        return;
-      }
-
-      removeFromQueue(socket.id);
-      leaveCurrentRoom(socket);
-
-      room.players.push({
-        socketId: socket.id,
-        name: sanitizeName(playerName, 'Jugador 2'),
-        score: 0,
-        connected: true,
+      const res = await service.joinRoom({
+        roomCode,
+        playerId: socket.id,
+        playerName,
       });
-      room.status = 'playing';
 
-      socketToRoom.set(socket.id, room.code);
-      socket.join(room.code);
-
-      const serialized = serializeRoom(room);
-      io.to(room.code).emit('room:ready', { roomState: serialized });
-      broadcastLobbyStats();
-
-      if (typeof ack === 'function') {
-        ack({
-          ok: true,
-          roomCode: room.code,
-          playerIndex: 1,
-          roomState: serialized,
-        });
+      if (res.ok) {
+        socketToRoom.set(socket.id, res.roomCode);
+        socket.join(res.roomCode);
+        io.to(res.roomCode).emit('room:ready', { roomState: res.roomState });
+        await broadcastLobbyStats();
       }
+      if (typeof ack === 'function') ack(res);
     });
 
-    socket.on('matchmaking:find', ({ playerName } = {}, ack) => {
-      removeFromQueue(socket.id);
-      leaveCurrentRoom(socket);
+    socket.on('matchmaking:find', async ({ playerName } = {}, ack) => {
+      await leaveSocketRoom(socket);
 
-      const cleanName = sanitizeName(playerName, 'Jugador');
-      const opponentEntry = matchmakingQueue.shift();
+      const res = await service.findMatch({ playerId: socket.id, playerName });
+      if (res.ok && res.matched) {
+        const room = await store.getRoom(res.roomCode);
+        if (room) {
+          const hostId = room.players[0].playerId;
+          const hostSocket = io.sockets.sockets.get(hostId);
 
-      if (opponentEntry) {
-        const opponentSocket = io.sockets.sockets.get(opponentEntry.socketId);
-        if (opponentSocket && opponentSocket.connected) {
-          const room = createRoomInstance(opponentSocket, opponentEntry.name, socket, cleanName);
-          const serialized = serializeRoom(room);
+          socketToRoom.set(socket.id, res.roomCode);
+          socket.join(res.roomCode);
 
-          opponentSocket.emit('matchmaking:matched', {
-            roomCode: room.code,
-            playerIndex: 0,
-            roomState: serialized,
-          });
-          socket.emit('matchmaking:matched', {
-            roomCode: room.code,
-            playerIndex: 1,
-            roomState: serialized,
-          });
-          broadcastLobbyStats();
-
-          if (typeof ack === 'function') {
-            ack({ ok: true, matched: true, roomCode: room.code, playerIndex: 1 });
+          if (hostSocket && hostSocket.connected) {
+            socketToRoom.set(hostId, res.roomCode);
+            hostSocket.join(res.roomCode);
+            hostSocket.emit('matchmaking:matched', {
+              roomCode: res.roomCode,
+              playerIndex: 0,
+              roomState: serializeRoom(room),
+            });
           }
-          return;
+
+          socket.emit('matchmaking:matched', {
+            roomCode: res.roomCode,
+            playerIndex: 1,
+            roomState: serializeRoom(room),
+          });
         }
       }
 
-      matchmakingQueue.push({ socketId: socket.id, name: cleanName });
-      broadcastLobbyStats();
-      if (typeof ack === 'function') {
-        ack({ ok: true, matched: false, queued: true });
-      }
+      await broadcastLobbyStats();
+      if (typeof ack === 'function') ack(res);
     });
 
-    socket.on('matchmaking:cancel', (_payload, ack) => {
+    socket.on('matchmaking:cancel', async (_payload, ack) => {
       const cb = typeof _payload === 'function' ? _payload : ack;
-      removeFromQueue(socket.id);
-      broadcastLobbyStats();
+      await service.cancelMatch({ playerId: socket.id });
+      await broadcastLobbyStats();
       if (typeof cb === 'function') cb({ ok: true });
     });
 
-    socket.on('game:preview', ({ roomCode, rowIndex, stickIndices } = {}) => {
+    socket.on('game:preview', async ({ roomCode, rowIndex, stickIndices } = {}) => {
       const code = socketToRoom.get(socket.id);
       if (!code || (roomCode && roomCode !== code)) return;
-      const room = rooms.get(code);
-      if (!room || room.status !== 'playing' || room.finished) return;
 
-      const playerIndex = room.players.findIndex((p) => p.socketId === socket.id);
-      if (playerIndex !== room.turnIndex) return;
-
-      socket.to(code).emit('game:opponent_preview', {
-        rowIndex: Number.isInteger(rowIndex) ? rowIndex : -1,
-        stickIndices: Array.isArray(stickIndices) ? stickIndices : [],
+      const res = await service.submitPreview({
+        roomCode: code,
+        playerId: socket.id,
+        rowIndex,
+        stickIndices,
       });
+      if (res.ok) {
+        socket.to(code).emit('game:opponent_preview', {
+          rowIndex: res.roomState.preview.rowIndex,
+          stickIndices: res.roomState.preview.stickIndices,
+        });
+      }
     });
 
-    socket.on('game:move', ({ roomCode, rowIndex, stickIndices } = {}, ack) => {
+    socket.on('game:move', async ({ roomCode, rowIndex, stickIndices } = {}, ack) => {
       const code = socketToRoom.get(socket.id);
       if (!code || (roomCode && roomCode !== code)) {
         if (typeof ack === 'function') ack({ ok: false, error: 'No perteneces a esta sala.' });
         return;
       }
 
-      const room = rooms.get(code);
-      if (!room || room.status !== 'playing') {
-        if (typeof ack === 'function') ack({ ok: false, error: 'La partida no está activa.' });
-        return;
-      }
-
-      if (room.finished) {
-        if (typeof ack === 'function') ack({ ok: false, error: 'La partida ya terminó.' });
-        return;
-      }
-
-      const playerIndex = room.players.findIndex((p) => p.socketId === socket.id);
-      if (playerIndex !== room.turnIndex) {
-        if (typeof ack === 'function') ack({ ok: false, error: 'No es tu turno.' });
-        return;
-      }
-
-      const result = applyMove(room.board, playerIndex, rowIndex, stickIndices);
-      if (!result.valid) {
-        if (typeof ack === 'function') ack({ ok: false, error: result.error });
-        return;
-      }
-
-      room.board = result.board;
-      room.moveCount += 1;
-      room.lastMove = {
-        playerIndex,
+      const res = await service.submitMove({
+        roomCode: code,
+        playerId: socket.id,
         rowIndex,
-        stickIndices: [...stickIndices],
-      };
-
-      if (result.finished) {
-        room.finished = true;
-        room.winnerIndex = result.winnerIndex;
-        room.loserIndex = result.loserIndex;
-        room.endReason = result.reason;
-        room.players[result.winnerIndex].score += 1;
-      } else {
-        room.turnIndex = result.nextTurn;
+        stickIndices,
+      });
+      if (res.ok) {
+        io.to(code).emit('game:state', { roomState: res.roomState });
       }
-
-      const serialized = serializeRoom(room);
-      io.to(code).emit('game:state', { roomState: serialized });
-
-      if (typeof ack === 'function') {
-        ack({ ok: true, roomState: serialized });
-      }
+      if (typeof ack === 'function') ack(res);
     });
 
-    socket.on('game:rematch', ({ roomCode } = {}, ack) => {
+    socket.on('game:rematch', async ({ roomCode } = {}, ack) => {
       const code = socketToRoom.get(socket.id);
       if (!code || (roomCode && roomCode !== code)) return;
-      const room = rooms.get(code);
-      if (!room || room.players.length < 2 || !room.finished) return;
 
-      const playerIndex = room.players.findIndex((p) => p.socketId === socket.id);
-      if (playerIndex === -1) return;
-
-      room.rematchVotes.add(playerIndex);
-
-      if (room.rematchVotes.size >= 2) {
-        room.board = createBoard();
-        room.startingPlayer = 1 - room.startingPlayer;
-        room.turnIndex = room.startingPlayer;
-        room.finished = false;
-        room.winnerIndex = null;
-        room.loserIndex = null;
-        room.endReason = null;
-        room.moveCount = 0;
-        room.lastMove = null;
-        room.rematchVotes.clear();
-
-        const serialized = serializeRoom(room);
-        io.to(code).emit('game:restarted', { roomState: serialized });
-      } else {
-        io.to(code).emit('game:rematch_status', {
-          rematchVotes: [...room.rematchVotes],
-        });
+      const res = await service.requestRematch({ roomCode: code, playerId: socket.id });
+      if (res.ok) {
+        if (res.restarted) {
+          io.to(code).emit('game:restarted', { roomState: res.roomState });
+        } else {
+          io.to(code).emit('game:rematch_status', {
+            rematchVotes: res.roomState.rematchVotes,
+          });
+        }
       }
-
       if (typeof ack === 'function') ack({ ok: true });
     });
 
-    socket.on('room:leave', () => {
-      removeFromQueue(socket.id);
-      leaveCurrentRoom(socket);
+    socket.on('room:leave', async () => {
+      await service.cancelMatch({ playerId: socket.id });
+      await leaveSocketRoom(socket);
     });
 
-    socket.on('disconnect', () => {
-      removeFromQueue(socket.id);
-      leaveCurrentRoom(socket);
-      broadcastLobbyStats();
+    socket.on('disconnect', async () => {
+      await service.cancelMatch({ playerId: socket.id });
+      await leaveSocketRoom(socket);
+      await broadcastLobbyStats();
     });
   });
 
-  return { app, httpServer, io, rooms };
+  return { app, httpServer, io, store, service };
 }
 
 const isDirectRun =

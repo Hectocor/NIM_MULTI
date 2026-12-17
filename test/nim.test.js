@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { io as createClient } from 'socket.io-client';
 import {
   applyMove,
@@ -10,6 +11,7 @@ import {
   validateMove,
 } from '../shared/nimLogic.js';
 import { createGameServer } from '../server.js';
+import { createApiApp } from '../api/app.js';
 
 function emitAck(socket, event, payload) {
   return new Promise((resolve) => {
@@ -186,4 +188,91 @@ test('servidor multijugador: sala privada, turnos, victoria y revancha', async (
   assert.equal(restarted.roomState.finished, false);
   assert.equal(restarted.roomState.turnIndex, 1);
   assert.deepEqual(getRowCounts(restarted.roomState.board), [3, 5, 7]);
+});
+
+test('API HTTP serverless (Vercel): salas, matchmaking, jugadas, revancha y abandono', async (t) => {
+  const { app } = createApiApp({ realtime: 'http-polling' });
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  const post = async (url, body) => {
+    const res = await fetch(`${baseUrl}${url}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return res.json();
+  };
+
+  const health = await (await fetch(`${baseUrl}/api/health?playerId=p1`)).json();
+  assert.equal(health.ok, true);
+  assert.equal(health.realtime, 'http-polling');
+  assert.equal(health.storage, 'memory');
+
+  // Matchmaking HTTP
+  const mm1 = await post('/api/matchmaking/find', { playerId: 'p1', playerName: 'Ana' });
+  assert.equal(mm1.ok, true);
+  assert.equal(mm1.queued, true);
+
+  const mm2 = await post('/api/matchmaking/find', { playerId: 'p2', playerName: 'Luis' });
+  assert.equal(mm2.ok, true);
+  assert.equal(mm2.matched, true);
+  assert.equal(mm2.playerIndex, 1);
+
+  const mm1Poll = await (await fetch(`${baseUrl}/api/matchmaking/status?playerId=p1`)).json();
+  assert.equal(mm1Poll.matched, true);
+  assert.equal(mm1Poll.roomCode, mm2.roomCode);
+  assert.equal(mm1Poll.playerIndex, 0);
+
+  const code = mm2.roomCode;
+
+  // Jugada fuera de turno rechazada
+  const badMove = await post(`/api/rooms/${code}/move`, {
+    playerId: 'p2',
+    rowIndex: 0,
+    stickIndices: [0],
+  });
+  assert.equal(badMove.ok, false);
+
+  // J1 quita 3 de fila 0, J2 quita 5 de fila 1, J1 quita 6 de fila 2 -> J1 gana
+  const m1 = await post(`/api/rooms/${code}/move`, {
+    playerId: 'p1',
+    rowIndex: 0,
+    stickIndices: [0, 1, 2],
+  });
+  assert.equal(m1.ok, true);
+
+  const m2 = await post(`/api/rooms/${code}/move`, {
+    playerId: 'p2',
+    rowIndex: 1,
+    stickIndices: [0, 1, 2, 3, 4],
+  });
+  assert.equal(m2.ok, true);
+
+  const m3 = await post(`/api/rooms/${code}/move`, {
+    playerId: 'p1',
+    rowIndex: 2,
+    stickIndices: [0, 1, 2, 3, 4, 5],
+  });
+  assert.equal(m3.ok, true);
+  assert.equal(m3.roomState.finished, true);
+  assert.equal(m3.roomState.winnerIndex, 0);
+
+  // Revancha por HTTP
+  const r1 = await post(`/api/rooms/${code}/rematch`, { playerId: 'p1' });
+  assert.equal(r1.restarted, false);
+  const r2 = await post(`/api/rooms/${code}/rematch`, { playerId: 'p2' });
+  assert.equal(r2.restarted, true);
+  assert.equal(r2.roomState.turnIndex, 1);
+
+  // Abandono notifica al rival en la sala
+  await post(`/api/rooms/${code}/leave`, { playerId: 'p1' });
+  const roomPoll = await (await fetch(`${baseUrl}/api/rooms/${code}?playerId=p2`)).json();
+  assert.equal(roomPoll.roomState.status, 'abandoned');
 });

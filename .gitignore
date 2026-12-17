@@ -1,4 +1,8 @@
 node_modules/
+public/vendor/
+public/shared/
+.vercel/
 .env
+.env.local
 .DS_Store
 *.log

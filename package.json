@@ -1,14 +1,20 @@
 {
   "name": "nim-fosforos",
   "version": "1.0.0",
-  "description": "Juego de ingenio Nim (3-5-7) en Phaser 3 con multijugador en línea y palitos de fósforo",
+  "description": "Juego de ingenio Nim (3-5-7) en Phaser con multijugador en línea y palitos de fósforo",
   "type": "module",
   "main": "server.js",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
+    "build": "node scripts/build-static.mjs",
+    "postinstall": "node scripts/build-static.mjs",
     "start": "node server.js",
     "test": "node --test"
   },
   "dependencies": {
+    "@upstash/redis": "^1.41.1",
     "express": "^5.3.0",
     "phaser": "^4.3.0",
     "socket.io": "^4.8.4"
