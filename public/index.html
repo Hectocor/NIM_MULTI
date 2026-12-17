@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>Nim de Fósforos · 3·5·7 Multijugador</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <div id="game-root"></div>
+
+      <!-- Lobby Overlay -->
+      <div id="lobby-overlay" class="overlay">
+        <div class="lobby-card">
+          <div class="brand-badge">JUEGO DE INGENIO · MODO MISÈRE</div>
+          <h1 class="title">Fósforos Nim <span class="accent">3 · 5 · 7</span></h1>
+          <p class="subtitle">
+            Retira 1 o más fósforos de <strong>una sola fila</strong> por turno.
+            Quien se quede con el último fósforo, <strong>pierde</strong>.
+          </p>
+
+          <div class="stats-bar">
+            <span id="stat-online" class="pill">● En línea: 1</span>
+            <span id="stat-rooms" class="pill">Salas activas: 0</span>
+          </div>
+
+          <div id="lobby-main-view">
+            <label class="field-label" for="player-name">Tu apodo</label>
+            <input
+              id="player-name"
+              type="text"
+              maxlength="18"
+              placeholder="Ej: Sofía"
+              autocomplete="nickname"
+            />
+
+            <div class="section-title">Multijugador en línea</div>
+            <div class="button-grid">
+              <button id="btn-quick-match" class="btn btn-primary">
+                <span class="btn-icon">⚡</span>
+                <span>Partida Rápida</span>
+              </button>
+              <button id="btn-create-room" class="btn btn-amber">
+                <span class="btn-icon">🔑</span>
+                <span>Crear Sala Privada</span>
+              </button>
+            </div>
+
+            <div class="join-row">
+              <input
+                id="room-code-input"
+                type="text"
+                maxlength="6"
+                placeholder="Código de sala (ej: K7P2M)"
+                autocomplete="off"
+              />
+              <button id="btn-join-room" class="btn btn-secondary">Unirse</button>
+            </div>
+
+            <div class="section-title">Otros modos</div>
+            <div class="button-grid three-col">
+              <button id="btn-cpu-casual" class="btn btn-ghost">🤖 CPU Casual</button>
+              <button id="btn-cpu-expert" class="btn btn-ghost">🧠 CPU Experto</button>
+              <button id="btn-local-2p" class="btn btn-ghost">👥 2 Jugadores Local</button>
+            </div>
+          </div>
+
+          <!-- Waiting Room / Matchmaking View -->
+          <div id="lobby-waiting-view" class="hidden">
+            <div class="waiting-box">
+              <div class="spinner"></div>
+              <h2 id="waiting-title">Esperando oponente...</h2>
+              <p id="waiting-desc">Comparte este código o enlace con tu amigo para empezar.</p>
+
+              <div id="room-code-display" class="code-box hidden">
+                <span id="room-code-text">-----</span>
+                <button id="btn-copy-link" class="btn btn-amber btn-sm">Copiar enlace</button>
+              </div>
+
+              <button id="btn-cancel-wait" class="btn btn-ghost">Cancelar</button>
+            </div>
+          </div>
+
+          <div id="lobby-error" class="error-banner hidden"></div>
+        </div>
+      </div>
+
+      <!-- Toast Notification -->
+      <div id="toast" class="toast hidden"></div>
+    </div>
+
+    <script src="/vendor/phaser.min.js"></script>
+    <script src="/socket.io/socket.io.js"></script>
+    <script type="module" src="/js/main.js"></script>
+  </body>
+</html>
