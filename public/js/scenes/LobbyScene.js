@@ -52,8 +52,11 @@ export class LobbyScene extends Phaser.Scene {
   }
 
   drawBackground() {
-    const w = 1024;
-    const h = 680;
+    const { width: w, height: h } = this.scale;
+    if (this.bgGroup) {
+      this.bgGroup.destroy(true);
+    }
+    this.bgGroup = this.add.group();
 
     const g = this.add.graphics();
     // Marco de madera oscura
@@ -61,24 +64,27 @@ export class LobbyScene extends Phaser.Scene {
     g.fillRect(0, 0, w, h);
 
     // Paño verde esmeralda oscuro
+    const pad = w < 700 ? 14 : 24;
     g.fillStyle(0x132b22, 1);
-    g.fillRoundedRect(24, 24, w - 48, h - 48, 22);
+    g.fillRoundedRect(pad, pad, w - pad * 2, h - pad * 2, 22);
     g.lineStyle(3, 0x4e3222, 0.9);
-    g.strokeRoundedRect(24, 24, w - 48, h - 48, 22);
+    g.strokeRoundedRect(pad, pad, w - pad * 2, h - pad * 2, 22);
+    this.bgGroup.add(g);
 
     // Abanico decorativo de fósforos en las esquinas
     const decorPositions = [
-      { x: 110, y: 560, angle: -24 },
-      { x: 145, y: 575, angle: -8 },
-      { x: 180, y: 580, angle: 8 },
-      { x: 860, y: 120, angle: 158 },
-      { x: 895, y: 135, angle: 175 },
-      { x: 928, y: 155, angle: 192 },
+      { x: 96, y: h - 108, angle: -24 },
+      { x: 130, y: h - 94, angle: -8 },
+      { x: 164, y: h - 90, angle: 8 },
+      { x: w - 150, y: 112, angle: 158 },
+      { x: w - 116, y: 126, angle: 175 },
+      { x: w - 84, y: 146, angle: 192 },
     ];
 
     decorPositions.forEach((p, idx) => {
-      const stick = this.add.image(p.x, p.y, 'matchstick').setAlpha(0.32).setScale(0.85);
+      const stick = this.add.image(p.x, p.y, 'matchstick').setAlpha(0.32).setScale(0.82);
       stick.setAngle(p.angle);
+      this.bgGroup.add(stick);
       this.tweens.add({
         targets: stick,
         y: p.y - 6,
@@ -89,7 +95,12 @@ export class LobbyScene extends Phaser.Scene {
       });
     });
 
-    this.add.image(118, 108, 'matchbox').setAngle(-12).setAlpha(0.42);
+    const box = this.add.image(102, 98, 'matchbox').setAngle(-12).setAlpha(0.42);
+    this.bgGroup.add(box);
+  }
+
+  handleOrientationChange() {
+    this.drawBackground();
   }
 
   getPlayerName() {
